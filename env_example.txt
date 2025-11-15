@@ -1,0 +1,15 @@
+# Telegram Bot Configuration
+TELEGRAM_BOT_TOKEN=8275104751:AAGtXkkueuCgkRle_RSYet8FnxxgsmleKFw
+
+# Ollama Configuration
+OLLAMA_BASE_URL=http://localhost:11434
+EMBEDDING_MODEL=qwen3-embedding:8b
+GENERATION_MODEL=qwen3:8b-system_promt
+
+# Database Configuration
+CHROMA_DB_PATH=./chroma_db
+DIALOGS_DB_PATH=./dialogs.db
+
+# Bot Settings
+MAX_DIALOG_HISTORY=50
+EMBEDDING_DIMENSION=1024
