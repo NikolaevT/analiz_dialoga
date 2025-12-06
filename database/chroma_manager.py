@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import chromadb
 from chromadb.config import Settings
+from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from typing import List, Dict, Optional
 
 # Отключаем телеметрию ChromaDB перед импортом
@@ -16,6 +17,35 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 import config
+from models.ollama_client import OllamaClient
+
+
+class OllamaEmbeddingFunction(EmbeddingFunction):
+    """Кастомная функция эмбеддинга для ChromaDB, использующая Ollama"""
+    
+    def __init__(self):
+        """Инициализация функции эмбеддинга"""
+        self.ollama_client = OllamaClient()
+    
+    def __call__(self, input: Documents) -> Embeddings:
+        """
+        Генерация эмбеддингов для списка документов
+        
+        Args:
+            input: Список текстов для векторизации
+        
+        Returns:
+            Список векторов эмбеддингов
+        """
+        embeddings = []
+        for text in input:
+            embedding = self.ollama_client.get_embedding(text)
+            if embedding:
+                embeddings.append(embedding)
+            else:
+                # Если эмбеддинг не получен, создаем нулевой вектор нужной размерности
+                embeddings.append([0.0] * config.EMBEDDING_DIMENSION)
+        return embeddings
 
 
 class ChromaManager:
@@ -29,56 +59,95 @@ class ChromaManager:
             settings=Settings(anonymized_telemetry=False)
         )
         
-        # Коллекции
+        # Создаем кастомную функцию эмбеддинга с использованием Ollama
+        # Это критично для правильной работы RAG - поиск и сохранение используют одну модель
+        embedding_function = OllamaEmbeddingFunction()
+        
+        # Коллекции с кастомной функцией эмбеддинга
         self.employees_collection = self.client.get_or_create_collection(
             name="employees",
-            metadata={"description": "Информация о сотрудниках"}
+            embedding_function=embedding_function,
+            metadata={"description": "Профили сотрудников для семантического поиска"}
         )
         
         self.projects_collection = self.client.get_or_create_collection(
             name="projects",
-            metadata={"description": "Информация о проектах"}
+            embedding_function=embedding_function,
+            metadata={"description": "Описания проектов для семантического поиска"}
+        )
+        
+        self.positions_collection = self.client.get_or_create_collection(
+            name="positions",
+            embedding_function=embedding_function,
+            metadata={"description": "Описания должностей/ролей для семантического поиска"}
         )
         
         self.chats_collection = self.client.get_or_create_collection(
             name="chats",
+            embedding_function=embedding_function,
             metadata={"description": "Информация о Telegram чатах"}
         )
     
-    def add_employee(self, 
-                     name: str,
-                     telegram_id: int,
-                     position: str,
-                     skills: List[str],
-                     projects: List[str],
-                     metadata: Optional[Dict] = None) -> str:
+    def add_employee_profile(self,
+                            first_name: str,
+                            last_name: str,
+                            position_name: str,
+                            position_description: Optional[str] = None,
+                            bmc_id: Optional[int] = None,
+                            telegram_id: Optional[int] = None,
+                            position_id: Optional[int] = None,
+                            additional_info: Optional[str] = None) -> str:
         """
-        Добавить сотрудника в базу
+        Добавить профиль сотрудника в векторную БД для семантического поиска
+        
+        Согласно архитектуре: векторизуем комбинацию first_name, last_name, 
+        position.name, position.description для поиска по смыслу.
         
         Args:
-            name: Имя сотрудника
-            telegram_id: Telegram ID
-            position: Должность
-            skills: Список навыков
-            projects: Список проектов
-            metadata: Дополнительные метаданные
+            first_name: Имя сотрудника
+            last_name: Фамилия сотрудника
+            position_name: Название должности
+            position_description: Описание должности/обязанностей
+            bmc_id: ID в корпоративной платформе (ключевое поле для интеграции)
+            telegram_id: ID в Telegram (ключевое поле для связи с ботом)
+            position_id: ID должности в реляционной БД
+            additional_info: Дополнительная информация (навыки, проекты и т.д.)
         
         Returns:
             ID сотрудника в ChromaDB
         """
-        employee_id = f"employee_{telegram_id}"
+        # Формируем текст для векторизации согласно архитектуре
+        # Комбинация: имя + фамилия + должность + описание должности
+        text_parts = [
+            f"Имя: {first_name} {last_name}",
+            f"Должность: {position_name}"
+        ]
         
-        # Текст для эмбеддинга: имя + должность + навыки + проекты
-        text_for_embedding = f"{name} {position} {' '.join(skills)} {' '.join(projects)}"
+        if position_description:
+            text_parts.append(f"Описание: {position_description}")
         
+        if additional_info:
+            text_parts.append(additional_info)
+        
+        text_for_embedding = ". ".join(text_parts)
+        
+        # Метаданные для связи с реляционной БД
         meta = {
-            "name": name,
-            "telegram_id": str(telegram_id),
-            "position": position,
-            "skills": ",".join(skills),
-            "projects": ",".join(projects),
-            **(metadata or {})
+            "first_name": first_name,
+            "last_name": last_name,
+            "position_name": position_name,
+            "position_id": str(position_id) if position_id else "",
+            "bmc_id": str(bmc_id) if bmc_id else "",
+            "telegram_id": str(telegram_id) if telegram_id else "",
         }
+        
+        # ID для вектора (используем bmc_id или telegram_id)
+        if bmc_id:
+            employee_id = f"employee_bmc_{bmc_id}"
+        elif telegram_id:
+            employee_id = f"employee_tg_{telegram_id}"
+        else:
+            employee_id = f"employee_{first_name}_{last_name}".replace(" ", "_")
         
         self.employees_collection.add(
             documents=[text_for_embedding],
@@ -88,6 +157,90 @@ class ChromaManager:
         
         return employee_id
     
+    def add_employee(self, 
+                     name: str,
+                     telegram_id: int,
+                     position: str,
+                     skills: List[str],
+                     projects: List[str],
+                     metadata: Optional[Dict] = None) -> str:
+        """
+        Устаревший метод для обратной совместимости.
+        Используйте add_employee_profile для новой архитектуры.
+        """
+        # Разделяем имя на first_name и last_name
+        name_parts = name.split(" ", 1)
+        first_name = name_parts[0]
+        last_name = name_parts[1] if len(name_parts) > 1 else ""
+        
+        additional_info = f"Навыки: {', '.join(skills)}. Проекты: {', '.join(projects)}"
+        
+        return self.add_employee_profile(
+            first_name=first_name,
+            last_name=last_name,
+            position_name=position,
+            telegram_id=telegram_id,
+            additional_info=additional_info,
+            **{**(metadata or {})}
+        )
+    
+    def add_project_description(self,
+                               name: str,
+                               description: str,
+                               project_id: Optional[int] = None,
+                               code: Optional[str] = None,
+                               additional_info: Optional[str] = None) -> str:
+        """
+        Добавить описание проекта в векторную БД для семантического поиска
+        
+        Согласно архитектуре: векторизуем name + description для поиска по смыслу.
+        
+        Args:
+            name: Название проекта
+            description: Описание проекта
+            project_id: ID проекта в реляционной БД
+            code: Код проекта (например, TEST_PLAT)
+            additional_info: Дополнительная информация (технологии и т.д.)
+        
+        Returns:
+            ID проекта в ChromaDB
+        """
+        # Формируем текст для векторизации согласно архитектуре
+        # Комбинация: название + описание
+        text_parts = [
+            f"Название: {name}",
+            f"Описание: {description}"
+        ]
+        
+        if additional_info:
+            text_parts.append(additional_info)
+        
+        text_for_embedding = ". ".join(text_parts)
+        
+        # Метаданные для связи с реляционной БД
+        meta = {
+            "name": name,
+            "description": description,
+            "project_id": str(project_id) if project_id else "",
+            "code": code or "",
+        }
+        
+        # ID для вектора
+        if project_id:
+            vector_id = f"project_{project_id}"
+        elif code:
+            vector_id = f"project_code_{code}"
+        else:
+            vector_id = f"project_{name}".replace(" ", "_")
+        
+        self.projects_collection.add(
+            documents=[text_for_embedding],
+            metadatas=[meta],
+            ids=[vector_id]
+        )
+        
+        return vector_id
+    
     def add_project(self,
                     name: str,
                     description: str,
@@ -95,38 +248,17 @@ class ChromaManager:
                     technologies: List[str],
                     metadata: Optional[Dict] = None) -> str:
         """
-        Добавить проект в базу
-        
-        Args:
-            name: Название проекта
-            description: Описание проекта
-            telegram_chat_id: ID Telegram чата проекта
-            technologies: Список технологий
-            metadata: Дополнительные метаданные
-        
-        Returns:
-            ID проекта в ChromaDB
+        Устаревший метод для обратной совместимости.
+        Используйте add_project_description для новой архитектуры.
         """
-        project_id = f"project_{telegram_chat_id}"
+        additional_info = f"Технологии: {', '.join(technologies)}"
         
-        # Текст для эмбеддинга: название + описание + технологии
-        text_for_embedding = f"{name} {description} {' '.join(technologies)}"
-        
-        meta = {
-            "name": name,
-            "description": description,
-            "telegram_chat_id": str(telegram_chat_id),
-            "technologies": ",".join(technologies),
-            **(metadata or {})
-        }
-        
-        self.projects_collection.add(
-            documents=[text_for_embedding],
-            metadatas=[meta],
-            ids=[project_id]
+        return self.add_project_description(
+            name=name,
+            description=description,
+            additional_info=additional_info,
+            **{**(metadata or {})}
         )
-        
-        return project_id
     
     def add_chat(self,
                  chat_id: int,
@@ -164,6 +296,52 @@ class ChromaManager:
         
         return chat_db_id
     
+    def add_position_description(self,
+                                 name: str,
+                                 description: Optional[str] = None,
+                                 position_id: Optional[int] = None) -> str:
+        """
+        Добавить описание должности/роли в векторную БД для семантического поиска
+        
+        Согласно архитектуре: векторизуем name + description для поиска по смыслу.
+        
+        Args:
+            name: Название должности
+            description: Описание обязанностей
+            position_id: ID должности в реляционной БД
+        
+        Returns:
+            ID должности в ChromaDB
+        """
+        # Формируем текст для векторизации согласно архитектуре
+        text_parts = [f"Название: {name}"]
+        
+        if description:
+            text_parts.append(f"Описание: {description}")
+        
+        text_for_embedding = ". ".join(text_parts)
+        
+        # Метаданные для связи с реляционной БД
+        meta = {
+            "name": name,
+            "description": description or "",
+            "position_id": str(position_id) if position_id else "",
+        }
+        
+        # ID для вектора
+        if position_id:
+            vector_id = f"position_{position_id}"
+        else:
+            vector_id = f"position_{name}".replace(" ", "_")
+        
+        self.positions_collection.add(
+            documents=[text_for_embedding],
+            metadatas=[meta],
+            ids=[vector_id]
+        )
+        
+        return vector_id
+    
     def search_employees(self, 
                         query: str,
                         n_results: int = 5,
@@ -188,15 +366,51 @@ class ChromaManager:
         employees = []
         if results['metadatas'] and results['metadatas'][0]:
             for metadata in results['metadatas'][0]:
+                # Формируем полное имя из first_name и last_name
+                first_name = metadata.get("first_name", "")
+                last_name = metadata.get("last_name", "")
+                full_name = f"{first_name} {last_name}".strip() if (first_name or last_name) else None
+                
                 employees.append({
-                    "name": metadata.get("name"),
-                    "telegram_id": int(metadata.get("telegram_id", 0)),
-                    "position": metadata.get("position"),
-                    "skills": metadata.get("skills", "").split(",") if metadata.get("skills") else [],
-                    "projects": metadata.get("projects", "").split(",") if metadata.get("projects") else []
+                    "name": full_name,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "telegram_id": int(metadata.get("telegram_id", 0)) if metadata.get("telegram_id") else None,
+                    "bmc_id": int(metadata.get("bmc_id", 0)) if metadata.get("bmc_id") else None,
+                    "position": metadata.get("position_name", ""),
+                    "position_id": int(metadata.get("position_id", 0)) if metadata.get("position_id") else None
                 })
         
         return employees
+    
+    def search_positions(self,
+                        query: str,
+                        n_results: int = 5) -> List[Dict]:
+        """
+        Поиск должностей по запросу (семантический поиск)
+        
+        Args:
+            query: Текст запроса
+            n_results: Количество результатов
+        
+        Returns:
+            Список найденных должностей с метаданными
+        """
+        results = self.positions_collection.query(
+            query_texts=[query],
+            n_results=n_results
+        )
+        
+        positions = []
+        if results['metadatas'] and results['metadatas'][0]:
+            for metadata in results['metadatas'][0]:
+                positions.append({
+                    "name": metadata.get("name"),
+                    "description": metadata.get("description"),
+                    "position_id": int(metadata.get("position_id", 0)) if metadata.get("position_id") else None
+                })
+        
+        return positions
     
     def search_projects(self,
                        query: str,
@@ -276,12 +490,19 @@ class ChromaManager:
             
             if results['metadatas'] and len(results['metadatas']) > 0:
                 metadata = results['metadatas'][0]
+                # Формируем полное имя из first_name и last_name
+                first_name = metadata.get("first_name", "")
+                last_name = metadata.get("last_name", "")
+                full_name = f"{first_name} {last_name}".strip() if (first_name or last_name) else None
+                
                 return {
-                    "name": metadata.get("name"),
-                    "telegram_id": int(metadata.get("telegram_id", 0)),
-                    "position": metadata.get("position"),
-                    "skills": metadata.get("skills", "").split(",") if metadata.get("skills") else [],
-                    "projects": metadata.get("projects", "").split(",") if metadata.get("projects") else []
+                    "name": full_name,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "telegram_id": int(metadata.get("telegram_id", 0)) if metadata.get("telegram_id") else None,
+                    "bmc_id": int(metadata.get("bmc_id", 0)) if metadata.get("bmc_id") else None,
+                    "position": metadata.get("position_name", ""),
+                    "position_id": int(metadata.get("position_id", 0)) if metadata.get("position_id") else None
                 }
         except Exception as e:
             print(f"Ошибка при поиске сотрудника по telegram_id: {e}")
@@ -312,19 +533,36 @@ class ChromaManager:
             except Exception as e:
                 print(f"  ⚠️ Коллекция 'chats' не найдена или уже удалена: {e}")
             
-            # Пересоздаем коллекции
+            try:
+                self.client.delete_collection(name="positions")
+                print("  ✅ Коллекция 'positions' удалена")
+            except Exception as e:
+                print(f"  ⚠️ Коллекция 'positions' не найдена или уже удалена: {e}")
+            
+            # Пересоздаем коллекции с кастомной функцией эмбеддинга
+            embedding_function = OllamaEmbeddingFunction()
+            
             self.employees_collection = self.client.get_or_create_collection(
                 name="employees",
-                metadata={"description": "Информация о сотрудниках"}
+                embedding_function=embedding_function,
+                metadata={"description": "Профили сотрудников для семантического поиска"}
             )
             
             self.projects_collection = self.client.get_or_create_collection(
                 name="projects",
-                metadata={"description": "Информация о проектах"}
+                embedding_function=embedding_function,
+                metadata={"description": "Описания проектов для семантического поиска"}
+            )
+            
+            self.positions_collection = self.client.get_or_create_collection(
+                name="positions",
+                embedding_function=embedding_function,
+                metadata={"description": "Описания должностей/ролей для семантического поиска"}
             )
             
             self.chats_collection = self.client.get_or_create_collection(
                 name="chats",
+                embedding_function=embedding_function,
                 metadata={"description": "Информация о Telegram чатах"}
             )
             

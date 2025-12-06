@@ -27,6 +27,7 @@ GENERATION_MODEL = os.getenv("GENERATION_MODEL", "qwen3:8b-system_promt")
 # Database
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")
 DIALOGS_DB_PATH = os.getenv("DIALOGS_DB_PATH", "./dialogs.db")
+EMPLOYEES_DB_PATH = os.getenv("EMPLOYEES_DB_PATH", "./employees.db")
 
 # Bot Settings
 MAX_DIALOG_HISTORY = int(os.getenv("MAX_DIALOG_HISTORY", "50"))
